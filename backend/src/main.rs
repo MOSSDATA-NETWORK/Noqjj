@@ -56,6 +56,8 @@ async fn main() -> anyhow::Result<()> {
     ensure_column(&pool, "schedules", "auto_disk_scan", "INTEGER NOT NULL DEFAULT 0").await?;
     // 上次运行未完成的磁盘扫描任务标记为中断（不自动续跑）
     diskscan::mark_interrupted(&pool).await;
+    // 检测规则升级后，按旧规则攒下的自动白名单作废（新规则必须重新扫过）
+    diskscan::reset_whitelist_on_rules_change(&pool).await;
 
     // 加密密钥：优先从环境变量读取，否则自动生成并打印
     let master_key = load_or_generate_master_key();

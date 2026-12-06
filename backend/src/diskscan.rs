@@ -12,6 +12,8 @@ use crate::{AppState, db};
 
 const KEY_CLEAN_COUNT: &str = "disk_whitelist_clean_count";
 const KEY_DAYS: &str = "disk_whitelist_days";
+/// 白名单是按哪一版检测规则（脚本版本）攒出来的
+const KEY_RULES_VERSION: &str = "disk_whitelist_rules_version";
 const DEFAULT_CLEAN_COUNT: i64 = 3;
 const DEFAULT_DAYS: i64 = 30;
 
@@ -213,6 +215,49 @@ async fn record_clean(pool: &SqlitePool, host_id: i64, vmid: &str) {
         if matches!(r, Ok(ref x) if x.rows_affected() > 0) {
             tracing::info!("Host {} VM {} 磁盘扫描连续 {} 次干净，自动加入白名单", host_id, vmid, threshold);
         }
+    }
+}
+
+/// 检测规则（脚本版本）变了：作废按旧规则攒下的自动白名单与连续干净次数，必须用新规则重新扫干净才能再进白名单
+/// ——否则白名单内的 VM 在有效期内不会被新规则做磁盘检查（v15 补 Runman 特征时发现）；手动加入的白名单保留
+/// 之后宿主机若仍跑旧版脚本（启动时重新部署失败），其干净结果也不计入白名单（见 run_one 的 script_version 判断）
+pub async fn reset_whitelist_on_rules_change(pool: &SqlitePool) {
+    let cur = crate::version::SCRIPT_VERSION;
+    let prev: Option<String> = match sqlx::query_scalar("SELECT value FROM settings WHERE key = ?")
+        .bind(KEY_RULES_VERSION)
+        .fetch_optional(pool)
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            // 读不到就按「规则已变」处理：多扫几次，不能漏扫
+            tracing::warn!("读取白名单规则版本失败，按规则已变更处理: {}", e);
+            None
+        }
+    };
+    if prev.as_deref() == Some(cur) {
+        return;
+    }
+    // 作废与记版本放在同一事务：要么都成功，要么都不生效（下次启动再试）
+    let res: Result<u64, sqlx::Error> = async {
+        let mut tx = pool.begin().await?;
+        let n = sqlx::query(
+            "UPDATE disk_scan_whitelist SET clean_streak = 0, whitelisted_at = NULL, source = NULL, updated_at = CURRENT_TIMESTAMP
+             WHERE COALESCE(source, '') != 'manual'")
+            .execute(&mut *tx).await?
+            .rows_affected();
+        sqlx::query("INSERT INTO settings (key, value, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP")
+            .bind(KEY_RULES_VERSION).bind(cur)
+            .execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(n)
+    }.await;
+    match res {
+        Ok(n) => tracing::info!(
+            "检测规则 {} → {}：已作废 {} 条自动白名单/连续干净记录（手动白名单保留）",
+            prev.as_deref().unwrap_or("-"), cur, n),
+        Err(e) => tracing::warn!("作废旧规则白名单失败（下次启动重试）: {}", e),
     }
 }
 
@@ -479,26 +524,32 @@ async fn run_one(state: &Arc<AppState>, host_id: i64, vmid: &str) -> (&'static s
         Err(e) => return ("error", truncate(&e.to_string(), 200)),
     };
 
-    let item = serde_json::from_str::<serde_json::Value>(output.trim())
-        .ok()
-        .and_then(|v| {
-            v.get("results")?
-                .as_array()?
-                .iter()
-                .find(|r| r.get("vmid").and_then(|x| x.as_str()) == Some(vmid))
-                .cloned()
-        });
+    let parsed = serde_json::from_str::<serde_json::Value>(output.trim()).ok();
+    let item = parsed.as_ref().and_then(|v| {
+        v.get("results")?
+            .as_array()?
+            .iter()
+            .find(|r| r.get("vmid").and_then(|x| x.as_str()) == Some(vmid))
+            .cloned()
+    });
     let Some(item) = item else {
         tracing::warn!("Disk scan {} VM {} unparsable output: {}", host.name, vmid, truncate(&output, 300));
         return ("error", "脚本输出不完整（可能超时）".to_string());
     };
+    // 宿主机上的脚本不是当前版本（v14 及以前不输出此字段）：结果照常落库，但干净结果不计入白名单
+    let script_version = parsed.as_ref().and_then(|v| v.get("script_version")?.as_str().map(str::to_string));
+    let current_rules = script_version.as_deref() == Some(crate::version::SCRIPT_VERSION);
+    if !current_rules {
+        tracing::warn!("Disk scan {} VM {}: 宿主机检测脚本版本 {} ≠ 当前 {}，本次干净结果不计入白名单",
+            host.name, vmid, script_version.as_deref().unwrap_or("旧版"), crate::version::SCRIPT_VERSION);
+    }
     let status = item.get("status").and_then(|v| v.as_str()).unwrap_or("");
     let method = item.get("method").and_then(|v| v.as_str()).unwrap_or("disk");
     let evidence = item.get("evidence").and_then(|v| v.as_str()).unwrap_or("");
 
     match status {
         "detected" | "clean" => {
-            if let Err(e) = apply_disk_result(state, &host, vmid, status, method, evidence).await {
+            if let Err(e) = apply_disk_result(state, &host, vmid, status, method, evidence, current_rules).await {
                 return ("error", format!("结果写入失败: {}", truncate(&e.to_string(), 150)));
             }
             if status == "detected" {
@@ -512,7 +563,7 @@ async fn run_one(state: &Arc<AppState>, host_id: i64, vmid: &str) -> (&'static s
     }
 }
 
-/// 磁盘扫描结果落库：状态变迁留档 + 通知 + 白名单
+/// 磁盘扫描结果落库：状态变迁留档 + 通知 + 白名单（current_rules=false：宿主机脚本不是当前版本，干净结果不计入白名单）
 async fn apply_disk_result(
     state: &Arc<AppState>,
     host: &db::Host,
@@ -520,6 +571,7 @@ async fn apply_disk_result(
     status: &str,
     method: &str,
     evidence: &str,
+    current_rules: bool,
 ) -> anyhow::Result<()> {
     let pool = &state.db;
     let prev = sqlx::query_as::<_, db::Result>(
@@ -548,7 +600,9 @@ async fn apply_disk_result(
         } else {
             db::upsert_result(pool, 0, host.id, vmid, "clean", method, evidence).await?;
         }
-        record_clean(pool, host.id, vmid).await;
+        if current_rules {
+            record_clean(pool, host.id, vmid).await;
+        }
     }
     Ok(())
 }

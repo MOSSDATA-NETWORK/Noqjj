@@ -95,7 +95,9 @@ const EVIDENCE_FIXED: Record<string, { label: string; desc: string }> = {
   zabbly_incus: { label: 'zabbly 软件源', desc: '配置了 zabbly 的 Incus 安装源——专门用于装 Incus 切鸡' },
   api_8443: { label: 'Incus 管理端口', desc: 'incusd 进程正在监听 8443 管理端口' },
   podman_split: { label: 'Podman 容器分裂', desc: 'Podman 运行多个容器、有 sing-box/xray 代理核心在跑，且呈现批量开实例特征：同一镜像 ≥3 个容器，或 ≥2 个容器开放 SSH(22) 端口——容器化分销（NAT VPS 分销）形态。自用的代理+监控等各异镜像容器不计；关机后的磁盘检测拿不到端口，只看同镜像数量' },
-  panel_run: { label: '分销面板运营痕迹', desc: '系统服务/代理配置文件中出现分销面板品牌（narwhalcloud / fuckip）——分销运营实锤' },
+  panel_run: { label: '分销面板运营痕迹', desc: '配置文件里出现 NarwhalCloud 平台对接地址（hosting.fuckip.me）或 agent 安装源（narwhal-cloud/runman-agent），或系统服务里出现分销面板品牌（narwhalcloud / fuckip）——分销运营实锤' },
+  runman: { label: 'Runman 分销程序', desc: '发现 NarwhalCloud（fuckip.me）Runman 节点程序 runman-agent 的专有痕迹（程序、配置、数据目录、系统服务、正在运行的出售实例、rmbr0 网桥或 runman 防火墙表）——把本机切成容器在 NarwhalCloud 出售，切鸡实锤。明细里的 platform token set 表示已接入平台；只剩 /var/lib/runman-agent 说明装过、已卸载' },
+  narwhal_agent: { label: 'NarwhalCloud 分销程序', desc: '发现 NarwhalCloud（fuckip.me）旧版节点程序 narwhal-agent 的专有痕迹（/opt/narwhal-agent、数据目录、系统服务、进程、narwhal-net 网桥，或其 podman / Incus / KVM 后端留下的配置与镜像）——切鸡实锤' },
   vm_stopped: { label: '已关机', desc: '检测时该 VM 处于关机状态，未执行检测' },
 }
 
@@ -124,7 +126,7 @@ function evidenceItems(e: string | null | undefined): EvidenceItem[] {
       if (m[1] === 'svc') return { raw: t, label: `可疑系统服务 × ${n}`, desc: `在 /etc/systemd/system/ 下发现 ${n} 个名称含 incus / shlii / nodehatch 的服务文件——安装了切鸡或机场相关服务`, items }
       if (m[1] === 'hist') return { raw: t, label: `可疑命令历史 × ${n}`, desc: `bash 历史中有 ${n} 条与 shlii.io / incushlii / nodehatch / jeeyio 相关的命令——执行过安装、管理或访问操作`, items }
       if (m[1] === 'jeeyio') return { raw: t, label: `jeeyio 域名引用 × ${n}`, desc: `发现 ${n} 处 jeeyio.com / jeeyio.net 的域名引用（进程命令行 / 配置文件 / 命令历史）——只按域名匹配，不按 IP（其 IP 为 Cloudflare 共享地址，按 IP 会误判）；不扫二进制文件（含数据库）和 .log 日志（代理访问记录里的域名只代表有人访问过该网站）`, items }
-      if (m[1] === 'panel_hist') return { raw: t, label: `分销面板域名提及 × ${n}`, desc: `bash 历史中出现 ${n} 次分销面板域名（narwhalcloud / fuckip）——弱信号：可能只是测评机 ping 商家测试点，结合下方明细人工判断`, items }
+      if (m[1] === 'panel_hist') return { raw: t, label: `分销面板命令历史 × ${n}`, desc: `命令历史（root 与各用户的 bash / zsh）中出现 ${n} 次 NarwhalCloud 相关内容（narwhalcloud / narwhal-cloud / fuckip 域名，或 runman-agent / narwhal-agent 命令）——明细是安装、操作 agent 的命令即装过的证据；只是 ping 测试点则为弱信号，结合下方明细人工判断`, items }
       return { raw: t, label: `可疑网络连接 × ${n}`, desc: `当前有 ${n} 条由可疑进程发起的网络连接——切鸡 / 机场程序正在联网运行`, items }
     }
     const fixed = EVIDENCE_FIXED[t]
