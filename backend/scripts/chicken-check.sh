@@ -1,5 +1,5 @@
 #!/bin/bash
-# chicken-check.sh — PVE 切鸡检测脚本 (v15)
+# chicken-check.sh — PVE 切鸡检测脚本 (v16)
 # 用法:
 #   chicken-check.sh --all                  批量扫描（并行，GA模式进VM检查，无GA标记needs_disk）
 #   chicken-check.sh --vmid <id>            单台扫描（GA优先，无GA则磁盘挂载）
@@ -15,6 +15,8 @@
 #           Podman 容器分裂（≥2 容器 + 代理核心 + 实例化特征：同镜像≥3 个容器 或 ≥2 个容器开放 SSH 22 端口）,
 #           NarwhalCloud(fuckip.me) 分销 agent（v15）：Runman(runman-agent，Rust) / narwhal-agent(Go) 的专有路径·服务·进程·实例,
 #           配置里的平台对接地址 hosting.fuckip.me、bash/zsh 历史中的安装与操作命令
+# v16：命令历史（hist / panel_hist）只认安装、运行、操作分销程序的命令（安装脚本、执行或下载平台文件、--token、agent 程序名），测连通/查看类命令与只出现平台域名的都不算；
+#      命令历史与访问审计/记录文件（.jsonl、audit/ logs/ 目录）不再计入 jeeyio / panel_run 的配置命中
 # 注意：nodeget-agent 是开源监控 NodeGet(github.com/NodeSeekDev/NodeGet) 的正常组件，不属于切鸡特征
 # 输出：JSON
 
@@ -31,7 +33,7 @@ PARALLEL="${CHICKEN_PARALLEL:-20}"
 #      8 秒时慢机器（1 核、高负载）已在 7.2~7.7 秒随机超时变成待磁盘扫描，VM 内多 0.3 秒就可能多跨一个轮询周期（+1 秒）
 GA_TIMEOUT=12
 MOUNT_POINT="/tmp/chicken-mount-$$"
-CC_VERSION="15"   # 脚本版本：--version 与单台模式输出的 script_version 共用，须与后端 SCRIPT_VERSION 一致
+CC_VERSION="16"   # 脚本版本：--version 与单台模式输出的 script_version 共用，须与后端 SCRIPT_VERSION 一致
 
 while [[ $# -gt 0 ]]; do
     case $1 in
@@ -74,12 +76,50 @@ det=""
 # 清洗: 去掉引号/反斜杠/#/|(会破坏提取与分段), 历史命令截断100字符
 [ "${svc:-0}" -gt 0 ] && found="${found}svc:${svc} " \
   && det="##svc=$(ls /etc/systemd/system/ 2>/dev/null | grep -iE "incus|shlii|nodehatch" | sed 's/["\\#|,]/ /g' | tr '\n' ',' | sed 's/,$//')"
-for h in /root/.bash_history /home/*/.bash_history; do
-  [ -f "$h" ] || continue
-  hc=$(grep -ciE "shlii\.io|incushlii|nodehatch|docs\.nodehatch\.com|jeeyio\.(com|net)" "$h" 2>/dev/null || true)
-  [ "${hc:-0}" -gt 0 ] && found="${found}hist:${hc} " \
-    && det="${det}##hist=$(grep -ihE "shlii\.io|incushlii|nodehatch|docs\.nodehatch\.com|jeeyio\.(com|net)" "$h" 2>/dev/null | sed 's/["\\#|,]/ /g' | cut -c1-100 | tr '\n' ',' | sed 's/,$//')"
-done
+# v16：命令历史只认「装过 / 运行过 / 操作过」分销程序的命令，查看和测连通的都不算：
+#      ① 执行了下载内容（管道给 shell、bash <(curl …)、bash -c / eval "$(curl …)"）直接计入；
+#      ② 否则（引号里的 | ; & 不算分隔）整行按 ; && || | 拆段，每段去掉 sudo/env/nohup/timeout 等前缀及其选项、K=V 后取命令名：
+#         每段都是测连通 / 查看类（ping、dig、nslookup、mtr、grep、cat、ps、find、ls、journalctl、systemctl status，
+#         以及只看网页的 curl / wget）时整行不算；curl / wget 把平台地址存成文件（-o / -O / > 文件）算下载，计入；
+#      ③ 有其他命令时还要带安装或运行特征才计入：安装脚本（install.sh、/install、xx.install.xx、路径里的 .sh/.py、shell 执行 .sh、
+#         python 执行 .py、下载成 .sh/.py）、chmod 加执行权限、--token / 面板地址参数，或 agent 程序名（incushlii、runman-agent、
+#         narwhal-agent、nodehatch-*、egress-agent、/opt/jeeyio）。只出现平台域名的（ping 测试点、curl 打开网页、DoH 查询、hosts 记录）都不算。
+#      LC_ALL=C：zsh 历史里的非法 UTF-8 字节会让部分 awk 中途报错退出。$1=关键词正则（小写；点号写成 [.]），其余=历史文件
+hist_ops() {
+  local kw="$1"; shift
+  LC_ALL=C awk -v kw="$kw" 'function unq(x,   r, i, ch, qs) { x = substr(x, 1, 4000); r = ""; qs = ""
+      for (i = 1; i <= length(x); i++) { ch = substr(x, i, 1)
+        if (qs != "") { if (ch == qs) qs = ""; else if (ch == "|" || ch == ";" || ch == "&") ch = " " }
+        else if (ch == q || ch == "\"") qs = ch
+        r = r ch }
+      return r }
+  BEGIN { q = sprintf("%c", 39) }
+  { l = tolower($0); if (l !~ kw) next
+    sub(/^: [0-9]+:[0-9]+;/, "", l); t = unq(l)
+    ex = (t ~ /[|] *(sudo( +-[^ |]+| +-[ug] +[^ |-][^ |]*)* +)?(([^ |]*\/)?env( +-[^ |]+| +[a-z_][a-z0-9_]*=[^ |]*)* +)?([^ |]*\/)?(ba|da|z|k|a)?sh[ ;&|)]/ || t ~ /[|] *(sudo( +-[^ |]+| +-[ug] +[^ |-][^ |]*)* +)?(([^ |]*\/)?env( +-[^ |]+| +[a-z_][a-z0-9_]*=[^ |]*)* +)?([^ |]*\/)?(ba|da|z|k|a)?sh$/ || t ~ /<[(] *(curl|wget)/ || t ~ /(eval|sh +-[a-z]*c) +.?[$][(] *(curl|wget)/)
+    mk = 0; ro = !ex; n = split(t, seg, ";|&&|[|]")
+    for (i = 1; !ex && i <= n; i++) { s = seg[i]; sub(/^[ (){}!]+/, "", s); sub(/^[^ ]*@[^ ]*[$#] */, "", s)
+      while (s ~ /^(sudo|doas|time|timeout|nice|ionice|stdbuf|watch|nohup|exec|env|command|do|then|else|if|while|until) / || s ~ /^[a-z_][a-z0-9_]*=[^ ]* /) {
+        if (s ~ /^command +-v/) { s = "which"; break }
+        sub(/^[^ ]+ +/, "", s); while (s ~ /^-/) { if (s ~ /^-[ug] +[^ -]/) sub(/^-[ug] +[^ ]+ */, "", s); else sub(/^[^ ]+ */, "", s) }
+        if (s ~ /^[0-9.]+[smhd]? /) sub(/^[^ ]+ +/, "", s) }
+      sub("^[(\"" q "]+", "", s); c = s; sub(/ .*$/, "", c); sub(/^.*\//, "", c)
+      if (c == "systemctl") { a = s; sub(/^[^ ]+ */, "", a); while (a ~ /^-/) sub(/^[^ ]+ */, "", a); sub(/ .*$/, "", a)
+        if (a ~ /^(status|is-active|is-enabled|is-failed|cat|show|list-units|list-unit-files)$/) continue }
+      if (c == "curl" || c == "wget") { d = " " s " "; nd = gsub(/( -[a-z0-9]*o|--output(-document)?)[ =]*.?(\/dev\/null|-).?[ )]/, " ", d)
+        gsub(/[0-9&]?> *.?\/dev\/null.?/, " ", d); gsub(/[0-9]?>&[0-9]/, " ", d); u = d; gsub(q "[^" q "]*" q, " ", d); gsub(/"[^"]*"/, " ", d)
+        if (d ~ / -[a-z0-9]*o|--output|--remote-name|>/) { ro = 0; if (s ~ kw) mk = 1 }
+        else if (c == "wget" && !nd && d !~ /--spider/ && u ~ /:\/\/[^\/ ]+\/[^ ]*[^\/ ]/) ro = 0
+        continue }
+      if (c != "" && c !~ /^(done|fi|esac|for|read|true|false|sleep|clear|wait|exit|ping6?|fping|mtr|traceroute6?|tracepath6?|nexttrace|besttrace|tcping|httping|dig|kdig|drill|nslookup|host|getent|resolvectl|whois|nc|ncat|netcat|telnet|tcpdump|grep|egrep|fgrep|zgrep|rg|ag|awk|echo|printf|cat|zcat|less|more|head|tail|sort|uniq|wc|cut|tr|column|jq|history|man|which|whereis|type|ps|pgrep|pidof|find|locate|ls|ll|stat|file|du|ss|netstat|lsof|journalctl|cd|pwd)$/) ro = 0 }
+    if (!ro && (ex || mk || l ~ /install[.]sh|[\/._-]install[.? \/]|[\/._-]install$|[^\/:]\/[^ ?#\/]*[.](sh|py)[^a-z0-9_]|[^\/:]\/[^ ?#\/]*[.](sh|py)$|^(ba|da|z|k|a)?sh +[^ ;&|]*[.]sh|[ ;&|(](ba|da|z|k|a)?sh +[^ ;&|]*[.]sh|python[0-9.]* +[^ ;&|]*[.]py|-[a-z]*o *[^ ]*[.](sh|py)|chmod +([ugoa]*[+][rwx]*x|[0-7][0-7][0-7])|--token|panel_url|platform_url|incushlii|runman-agent|narwhal-agent|nodehatch[^.]|nodehatch$|egress-agent|\/opt\/jeeyio/)) print }' "$@" 2>/dev/null </dev/null
+}
+# root 与各用户的命令历史（bash/zsh/ash 等 *_history，及 zsh 的 .zhistory/.histfile）
+HF=(); for h in /root/.*_history /root/.zhistory /root/.histfile /home/*/.*_history /home/*/.zhistory /home/*/.histfile; do [ -f "$h" ] && HF+=("$h"); done
+h_lines=$(hist_ops 'shlii[.]io|incushlii|nodehatch|jeeyio[.](com|net|install)|/opt/jeeyio' "${HF[@]}")
+hc=$(echo "$h_lines" | grep -c . || true)
+[ "${hc:-0}" -gt 0 ] && found="${found}hist:${hc} " \
+  && det="${det}##hist=$(echo "$h_lines" | sed 's/["\\#|,]/ /g' | cut -c1-100 | head -20 | tr '\n' ',' | sed 's/,$//')"
 # 网络连接是瞬态的：一次采样，计数与明细同源，避免两次ss之间连接断开导致计数有明细无
 net_lines=$(ss -tnp 2>/dev/null | grep -iE "incushlii|shlii|nodehatch")
 net=$(echo "$net_lines" | grep -c .)
@@ -94,7 +134,9 @@ net=$(echo "$net_lines" | grep -c .)
 #      GA 整次执行有时限，单独再扫一遍容易超时，超时即漏检；命中文件再逐个分类（文件数很少）
 #      先扫系统配置目录、家目录放最后：慢机器 5 秒内扫不完、或命中过多被截断时，先保住系统配置
 gI=""; [ "$(echo x | grep -I -c x 2>/dev/null)" = "1" ] && gI="-I"
-cfg_hits=$(timeout 5 grep -rilE $gI "jeeyio\.(com|net)|hosting\.fuckip\.me|narwhal-cloud/runman-agent" /etc /usr/local/etc /opt /root /home 2>/dev/null </dev/null | grep -ivE '\.log([.-][0-9-]+)?$' | head -60)
+# v16：命令历史文件归 hist / panel_hist（逐行区分测试与安装）；访问审计/记录文件（.jsonl/.ndjson、audit/ logs/ 目录）
+#      同 .log：里面的域名只说明有人经这台机访问过该网站（heki 代理节点 domain-audit 误报案）
+cfg_hits=$(timeout 5 grep -rilE $gI "jeeyio\.(com|net)|hosting\.fuckip\.me|narwhal-cloud/runman-agent" /etc /usr/local/etc /opt /root /home 2>/dev/null </dev/null | grep -ivE '\.log([.-][0-9-]+)?$|/\.[^/]*_history$|/\.zhistory$|/\.histfile$|\.(jsonl|ndjson)([.-][0-9-]+)?$|^/(etc|opt|root|usr/local/etc|home/[^/]+)/(.*/)?(audit|logs?)/' | head -60)
 j_lines=$( { ps -eo args 2>/dev/null | grep -iE "jeeyio\.(com|net)" | grep -v grep;
             echo "$cfg_hits" | grep . | while IFS= read -r f; do grep -qiE "jeeyio\.(com|net)" "$f" 2>/dev/null </dev/null && echo "$f"; done | head -20; } )
 jn=$(echo "$j_lines" | grep -c . || true)
@@ -176,18 +218,12 @@ pr=$(grep -rioE "narwhalcloud|fuckip" /etc/systemd/system /usr/local/etc 2>/dev/
 nf=$(echo "$cfg_hits" | grep . | grep -vE '^/(root|home/[^/]+)/\.' | while IFS= read -r f; do grep -qiE "hosting\.fuckip\.me|narwhal-cloud/runman-agent" "$f" 2>/dev/null </dev/null && echo "$f"; done | head -5 | sed 's/["\\#|,]/ /g' | cut -c1-80 | tr '\n' ',' | sed 's/,$//')
 [ -n "$nf" ] && pr="${pr:+${pr},}${nf}"
 [ -n "$pr" ] && found="${found}panel_run " && det="${det}##panel_run=${pr}"
-# v15：查 root 与 /home 下所有用户的命令历史（*_history 含 bash/zsh/ash，及 zsh 的 .zhistory/.histfile）；补上安装源 narwhal-cloud（带横杠，旧正则漏掉）、runman-agent、narwhal-agent
-#      -a：zsh 历史含多字节字符时 GNU grep 会当二进制只回一句「匹配」；BusyBox 不支持 -a 时不加
-gA=""; [ "$(echo x | grep -a -c x 2>/dev/null)" = "1" ] && gA="-a"
-ph=0; phd=""
-for h in /root/.*_history /root/.zhistory /root/.histfile /home/*/.*_history /home/*/.zhistory /home/*/.histfile; do
-  [ -f "$h" ] || continue
-  c=$(grep $gA -ciE "narwhal-?cloud|fuckip|runman-agent|narwhal-agent" "$h" 2>/dev/null </dev/null || true)
-  [ "${c:-0}" -gt 0 ] 2>/dev/null || continue
-  ph=$((ph + c))
-  phd="${phd}$(grep $gA -inE "narwhal-?cloud|fuckip|runman-agent|narwhal-agent" "$h" 2>/dev/null </dev/null | sed 's/["\\#|,]/ /g' | cut -c1-90 | head -3 | tr '\n' ',')"
-done
-[ "$ph" -gt 0 ] && found="${found}panel_hist:${ph} " && det="${det}##panel_hist=$(echo "${phd%,}" | cut -c1-600)"
+# v15：查 root 与 /home 下所有用户的命令历史；补上安装源 narwhal-cloud（带横杠，旧正则漏掉）、runman-agent、narwhal-agent
+# v16：与 hist 同一批历史文件，只认带安装或运行特征的命令（只 ping 测试点、curl 平台网页不算，见 hist_ops）
+p_lines=$(hist_ops 'narwhal-?cloud|fuckip|runman-agent|narwhal-agent' "${HF[@]}")
+ph=$(echo "$p_lines" | grep -c . || true)
+[ "${ph:-0}" -gt 0 ] && found="${found}panel_hist:${ph} " \
+  && det="${det}##panel_hist=$(echo "$p_lines" | sed 's/["\\#|,]/ /g' | cut -c1-90 | head -3 | tr '\n' ',' | sed 's/,$//' | cut -c1-600)"
 [ -n "$found" ] && echo "FOUND:${found}${det}" || echo "CLEAN"
 CHECKEOF
 )
@@ -259,6 +295,37 @@ disk_units() {
     for d in $(disk_dirs etc/systemd/system lib/systemd/system usr/lib/systemd/system); do
         ls "$d" 2>/dev/null
     done | sort -u
+}
+
+# v16：命令历史只认「装过 / 运行过」分销程序的命令（与 GA 段 hist_ops 完全相同，判定说明见那里）
+hist_ops() {
+  local kw="$1"; shift
+  LC_ALL=C awk -v kw="$kw" 'function unq(x,   r, i, ch, qs) { x = substr(x, 1, 4000); r = ""; qs = ""
+      for (i = 1; i <= length(x); i++) { ch = substr(x, i, 1)
+        if (qs != "") { if (ch == qs) qs = ""; else if (ch == "|" || ch == ";" || ch == "&") ch = " " }
+        else if (ch == q || ch == "\"") qs = ch
+        r = r ch }
+      return r }
+  BEGIN { q = sprintf("%c", 39) }
+  { l = tolower($0); if (l !~ kw) next
+    sub(/^: [0-9]+:[0-9]+;/, "", l); t = unq(l)
+    ex = (t ~ /[|] *(sudo( +-[^ |]+| +-[ug] +[^ |-][^ |]*)* +)?(([^ |]*\/)?env( +-[^ |]+| +[a-z_][a-z0-9_]*=[^ |]*)* +)?([^ |]*\/)?(ba|da|z|k|a)?sh[ ;&|)]/ || t ~ /[|] *(sudo( +-[^ |]+| +-[ug] +[^ |-][^ |]*)* +)?(([^ |]*\/)?env( +-[^ |]+| +[a-z_][a-z0-9_]*=[^ |]*)* +)?([^ |]*\/)?(ba|da|z|k|a)?sh$/ || t ~ /<[(] *(curl|wget)/ || t ~ /(eval|sh +-[a-z]*c) +.?[$][(] *(curl|wget)/)
+    mk = 0; ro = !ex; n = split(t, seg, ";|&&|[|]")
+    for (i = 1; !ex && i <= n; i++) { s = seg[i]; sub(/^[ (){}!]+/, "", s); sub(/^[^ ]*@[^ ]*[$#] */, "", s)
+      while (s ~ /^(sudo|doas|time|timeout|nice|ionice|stdbuf|watch|nohup|exec|env|command|do|then|else|if|while|until) / || s ~ /^[a-z_][a-z0-9_]*=[^ ]* /) {
+        if (s ~ /^command +-v/) { s = "which"; break }
+        sub(/^[^ ]+ +/, "", s); while (s ~ /^-/) { if (s ~ /^-[ug] +[^ -]/) sub(/^-[ug] +[^ ]+ */, "", s); else sub(/^[^ ]+ */, "", s) }
+        if (s ~ /^[0-9.]+[smhd]? /) sub(/^[^ ]+ +/, "", s) }
+      sub("^[(\"" q "]+", "", s); c = s; sub(/ .*$/, "", c); sub(/^.*\//, "", c)
+      if (c == "systemctl") { a = s; sub(/^[^ ]+ */, "", a); while (a ~ /^-/) sub(/^[^ ]+ */, "", a); sub(/ .*$/, "", a)
+        if (a ~ /^(status|is-active|is-enabled|is-failed|cat|show|list-units|list-unit-files)$/) continue }
+      if (c == "curl" || c == "wget") { d = " " s " "; nd = gsub(/( -[a-z0-9]*o|--output(-document)?)[ =]*.?(\/dev\/null|-).?[ )]/, " ", d)
+        gsub(/[0-9&]?> *.?\/dev\/null.?/, " ", d); gsub(/[0-9]?>&[0-9]/, " ", d); u = d; gsub(q "[^" q "]*" q, " ", d); gsub(/"[^"]*"/, " ", d)
+        if (d ~ / -[a-z0-9]*o|--output|--remote-name|>/) { ro = 0; if (s ~ kw) mk = 1 }
+        else if (c == "wget" && !nd && d !~ /--spider/ && u ~ /:\/\/[^\/ ]+\/[^ ]*[^\/ ]/) ro = 0
+        continue }
+      if (c != "" && c !~ /^(done|fi|esac|for|read|true|false|sleep|clear|wait|exit|ping6?|fping|mtr|traceroute6?|tracepath6?|nexttrace|besttrace|tcping|httping|dig|kdig|drill|nslookup|host|getent|resolvectl|whois|nc|ncat|netcat|telnet|tcpdump|grep|egrep|fgrep|zgrep|rg|ag|awk|echo|printf|cat|zcat|less|more|head|tail|sort|uniq|wc|cut|tr|column|jq|history|man|which|whereis|type|ps|pgrep|pidof|find|locate|ls|ll|stat|file|du|ss|netstat|lsof|journalctl|cd|pwd)$/) ro = 0 }
+    if (!ro && (ex || mk || l ~ /install[.]sh|[\/._-]install[.? \/]|[\/._-]install$|[^\/:]\/[^ ?#\/]*[.](sh|py)[^a-z0-9_]|[^\/:]\/[^ ?#\/]*[.](sh|py)$|^(ba|da|z|k|a)?sh +[^ ;&|]*[.]sh|[ ;&|(](ba|da|z|k|a)?sh +[^ ;&|]*[.]sh|python[0-9.]* +[^ ;&|]*[.]py|-[a-z]*o *[^ ]*[.](sh|py)|chmod +([ugoa]*[+][rwx]*x|[0-7][0-7][0-7])|--token|panel_url|platform_url|incushlii|runman-agent|narwhal-agent|nodehatch[^.]|nodehatch$|egress-agent|\/opt\/jeeyio/)) print }' "$@" 2>/dev/null </dev/null
 }
 
 check_vm_disk() {
@@ -346,18 +413,26 @@ check_vm_disk() {
         local det=""
         [ "${svc:-0}" -gt 0 ] && found="${found}svc:${svc} " \
           && det="##svc=$(ls "$MOUNT_POINT/etc/systemd/system/" 2>/dev/null | grep -iE "incus|shlii|nodehatch" | sed 's/["\\#|,]/ /g' | tr '\n' ',' | sed 's/,$//')"
-        local hc
-        hc=$(grep -ciE "shlii\.io|incushlii|nodehatch|docs\.nodehatch\.com|jeeyio\.(com|net)" "$MOUNT_POINT/root/.bash_history" 2>/dev/null || true)
+        # v16：root 与各用户的 bash/zsh 等命令历史（原来只查 root 的 bash 历史）；跳过软链与解析到挂载点外的文件（会指回宿主机）
+        local h r hc h_lines
+        local -a HF=()
+        for h in "$MOUNT_POINT"/root/.*_history "$MOUNT_POINT"/root/.zhistory "$MOUNT_POINT"/root/.histfile "$MOUNT_POINT"/home/*/.*_history "$MOUNT_POINT"/home/*/.zhistory "$MOUNT_POINT"/home/*/.histfile; do
+            [ -f "$h" ] && [ ! -L "$h" ] || continue
+            r=$(readlink -f "$h" 2>/dev/null); case "$r" in "$MOUNT_POINT"/*) HF+=("$h") ;; esac
+        done
+        h_lines=$(hist_ops 'shlii[.]io|incushlii|nodehatch|jeeyio[.](com|net|install)|/opt/jeeyio' ${HF[@]+"${HF[@]}"})
+        hc=$(echo "$h_lines" | grep -c . || true)
         [ "${hc:-0}" -gt 0 ] && found="${found}hist:${hc} " \
-          && det="${det}##hist=$(grep -ihE "shlii\.io|incushlii|nodehatch|docs\.nodehatch\.com|jeeyio\.(com|net)" "$MOUNT_POINT/root/.bash_history" 2>/dev/null | sed 's/["\\#|,]/ /g' | cut -c1-100 | tr '\n' ',' | sed 's/,$//')"
+          && det="${det}##hist=$(echo "$h_lines" | sed 's/["\\#|,[:cntrl:]]/ /g' | cut -c1-100 | head -20 | tr '\n' ',' | sed 's/,$//')"
         # jeeyio 域名引用（配置文件）：只按域名匹配，不按 IP（Cloudflare 共享 IP 会误判）
         # v13：跳过二进制文件(-I，宿主机为 GNU grep)与 *.log 日志（同 GA：访问记录里的域名不代表装了 jeeyio）
+        # v16：命令历史归 hist（逐行区分测试与安装）；访问审计/记录文件（.jsonl/.ndjson、audit/ logs/ 目录）同 .log 不算
         local j_lines
-        j_lines=$(timeout 8 grep -rilIE "jeeyio\.(com|net)" "$MOUNT_POINT/etc" "$MOUNT_POINT/root" "$MOUNT_POINT/opt" "$MOUNT_POINT/home" 2>/dev/null | grep -ivE '\.log([.-][0-9-]+)?$' | sed "s|$MOUNT_POINT||" | head -20)
+        j_lines=$(timeout 8 grep -rilIE "jeeyio\.(com|net)" "$MOUNT_POINT/etc" "$MOUNT_POINT/root" "$MOUNT_POINT/opt" "$MOUNT_POINT/home" 2>/dev/null | grep -ivE '\.log([.-][0-9-]+)?$' | sed "s|$MOUNT_POINT||" | grep -ivE '/\.[^/]*_history$|/\.zhistory$|/\.histfile$|\.(jsonl|ndjson)([.-][0-9-]+)?$|^/(etc|opt|root|usr/local/etc|home/[^/]+)/(.*/)?(audit|logs?)/' | head -20)
         local jn
         jn=$(echo "$j_lines" | grep -c . || true)
         [ "${jn:-0}" -gt 0 ] && found="${found}jeeyio:${jn} " \
-          && det="${det}##jeeyio=$(echo "$j_lines" | sed 's/["\\#|,]/ /g' | cut -c1-100 | tr '\n' ',' | sed 's/,$//')"
+          && det="${det}##jeeyio=$(echo "$j_lines" | sed 's/["\\#|,[:cntrl:]]/ /g' | cut -c1-100 | tr '\n' ',' | sed 's/,$//')"
         # Podman 容器分裂（磁盘态）：容器存储层非空 + 代理核心二进制存在
         #   + v13：同一镜像 ≥3 个容器（读 containers.json；磁盘态拿不到端口信息，只用同镜像条件）
         local cs="$MOUNT_POINT/var/lib/containers/storage"
@@ -409,20 +484,15 @@ check_vm_disk() {
         # v15：配置目录里的平台对接地址 / narwhal-cloud 安装源（磁盘模式没有 8 秒限制，单独扫一遍；目录为空时不能调 grep -r，否则扫当前目录）
         local nd nf=""
         nd=$(disk_dirs etc usr/local/etc opt root home)
-        [ -n "$nd" ] && nf=$(timeout 8 grep -rilIE "hosting\.fuckip\.me|narwhal-cloud/runman-agent" $nd 2>/dev/null | grep -ivE '\.log([.-][0-9-]+)?$' | sed "s#$MOUNT_POINT##" | grep -vE '^/(root|home/[^/]+)/\.' | head -5 | sed 's/["\\#|,[:cntrl:]]/ /g' | cut -c1-80 | tr '\n' ',' | sed 's/,$//')
+        [ -n "$nd" ] && nf=$(timeout 8 grep -rilIE "hosting\.fuckip\.me|narwhal-cloud/runman-agent" $nd 2>/dev/null | grep -ivE '\.log([.-][0-9-]+)?$' | sed "s#$MOUNT_POINT##" | grep -ivE '^/(root|home/[^/]+)/\.|\.(jsonl|ndjson)([.-][0-9-]+)?$|^/(etc|opt|root|usr/local/etc|home/[^/]+)/(.*/)?(audit|logs?)/' | head -5 | sed 's/["\\#|,[:cntrl:]]/ /g' | cut -c1-80 | tr '\n' ',' | sed 's/,$//')
         [ -n "$nf" ] && pr="${pr:+${pr},}${nf}"
         [ -n "$pr" ] && found="${found}panel_run " && det="${det}##panel_run=${pr}"
-        # v15：root 与 /home 下所有用户的命令历史（*_history 含 bash/zsh/ash，及 .zhistory/.histfile）；补上 narwhal-cloud（带横杠）、runman-agent、narwhal-agent
-        local h c r ph=0 phd=""
-        for h in "$MOUNT_POINT"/root/.*_history "$MOUNT_POINT"/root/.zhistory "$MOUNT_POINT"/root/.histfile "$MOUNT_POINT"/home/*/.*_history "$MOUNT_POINT"/home/*/.zhistory "$MOUNT_POINT"/home/*/.histfile; do
-            [ -f "$h" ] && [ ! -L "$h" ] || continue
-            r=$(readlink -f "$h" 2>/dev/null); case "$r" in "$MOUNT_POINT"/*) ;; *) continue ;; esac
-            c=$(grep -aciE "narwhal-?cloud|fuckip|runman-agent|narwhal-agent" "$h" 2>/dev/null || true)
-            [ "${c:-0}" -gt 0 ] 2>/dev/null || continue
-            ph=$((ph + c))
-            phd="${phd}$(grep -ainE "narwhal-?cloud|fuckip|runman-agent|narwhal-agent" "$h" 2>/dev/null | sed 's/["\\#|,[:cntrl:]]/ /g' | cut -c1-90 | head -3 | tr '\n' ',')"
-        done
-        [ "$ph" -gt 0 ] && found="${found}panel_hist:${ph} " && det="${det}##panel_hist=$(echo "${phd%,}" | cut -c1-600)"
+        # v15：命令历史里的 narwhal-cloud（带横杠）、runman-agent、narwhal-agent；v16：与 hist 同一批文件，只认带安装或运行特征的命令
+        local p_lines ph
+        p_lines=$(hist_ops 'narwhal-?cloud|fuckip|runman-agent|narwhal-agent' ${HF[@]+"${HF[@]}"})
+        ph=$(echo "$p_lines" | grep -c . || true)
+        [ "${ph:-0}" -gt 0 ] && found="${found}panel_hist:${ph} " \
+          && det="${det}##panel_hist=$(echo "$p_lines" | sed 's/["\\#|,[:cntrl:]]/ /g' | cut -c1-90 | head -3 | tr '\n' ',' | sed 's/,$//' | cut -c1-600)"
         umount "$MOUNT_POINT" 2>/dev/null
         if [ -n "$found" ]; then
             result="detected|disk|${found% }${det}"

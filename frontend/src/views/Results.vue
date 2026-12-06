@@ -124,9 +124,9 @@ function evidenceItems(e: string | null | undefined): EvidenceItem[] {
       const n = Number(m[2])
       const items = detailMap[m[1]]
       if (m[1] === 'svc') return { raw: t, label: `可疑系统服务 × ${n}`, desc: `在 /etc/systemd/system/ 下发现 ${n} 个名称含 incus / shlii / nodehatch 的服务文件——安装了切鸡或机场相关服务`, items }
-      if (m[1] === 'hist') return { raw: t, label: `可疑命令历史 × ${n}`, desc: `bash 历史中有 ${n} 条与 shlii.io / incushlii / nodehatch / jeeyio 相关的命令——执行过安装、管理或访问操作`, items }
-      if (m[1] === 'jeeyio') return { raw: t, label: `jeeyio 域名引用 × ${n}`, desc: `发现 ${n} 处 jeeyio.com / jeeyio.net 的域名引用（进程命令行 / 配置文件 / 命令历史）——只按域名匹配，不按 IP（其 IP 为 Cloudflare 共享地址，按 IP 会误判）；不扫二进制文件（含数据库）和 .log 日志（代理访问记录里的域名只代表有人访问过该网站）`, items }
-      if (m[1] === 'panel_hist') return { raw: t, label: `分销面板命令历史 × ${n}`, desc: `命令历史（root 与各用户的 bash / zsh）中出现 ${n} 次 NarwhalCloud 相关内容（narwhalcloud / narwhal-cloud / fuckip 域名，或 runman-agent / narwhal-agent 命令）——明细是安装、操作 agent 的命令即装过的证据；只是 ping 测试点则为弱信号，结合下方明细人工判断`, items }
+      if (m[1] === 'hist') return { raw: t, label: `可疑命令历史 × ${n}`, desc: `命令历史（root 与各用户的 bash / zsh）中有 ${n} 条安装或运行 shlii.io / incushlii / nodehatch / jeeyio 相关程序的命令——装过或用过的证据。只是 ping / dig / nslookup / mtr 测连通、curl 打开网页、echo / grep 查看的命令不计入`, items }
+      if (m[1] === 'jeeyio') return { raw: t, label: `jeeyio 域名引用 × ${n}`, desc: `发现 ${n} 处 jeeyio.com / jeeyio.net 的域名引用（进程命令行 / 配置文件）——只按域名匹配，不按 IP（其 IP 为 Cloudflare 共享地址，按 IP 会误判）；不扫二进制文件（含数据库）、.log 日志和访问审计记录（.jsonl、audit / logs 目录；代理访问记录里的域名只代表有人访问过该网站）；命令历史归「可疑命令历史」逐条判断`, items }
+      if (m[1] === 'panel_hist') return { raw: t, label: `分销面板命令历史 × ${n}`, desc: `命令历史（root 与各用户的 bash / zsh）中有 ${n} 条安装或操作 NarwhalCloud agent 的命令（下载执行 runman-agent / narwhal-agent 安装脚本、带 token 安装、操作 agent 服务等）——装过的证据。只是 ping 测试点、curl 打开平台网页的命令不计入`, items }
       return { raw: t, label: `可疑网络连接 × ${n}`, desc: `当前有 ${n} 条由可疑进程发起的网络连接——切鸡 / 机场程序正在联网运行`, items }
     }
     const fixed = EVIDENCE_FIXED[t]
